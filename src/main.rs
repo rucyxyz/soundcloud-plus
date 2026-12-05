@@ -10,20 +10,18 @@ use std::{io::Cursor, sync::{mpsc, Arc, Mutex}, thread, time::{Duration, Instant
 
 const N: usize = 48;
 const ORANGE: Color32 = Color32::from_rgb(255, 85, 0);
-const GENRES: [(&str, &str); 8] = [("全ジャンル", "all-music"), ("ヒップホップ", "hiphoprap"), ("エレクトロ", "electronic"),
-    ("ポップ", "pop"), ("ダンス/EDM", "danceedm"), ("ロック", "rock"), ("アンビエント", "ambient"), ("R&B", "rbsoul")];
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
     vol: f32, speed: f32, dim: f32, bg: Option<String>, cover: bool, vis: bool, vis_style: u8,
-    shuffle: bool, repeat: u8, top: bool, token: String,
+    shuffle: bool, repeat: u8, top: bool, token: String, panel: f32,
     likes: Vec<Track>, lists: Vec<(String, Vec<Track>)>, history: Vec<Track>,
 }
 impl Default for Saved {
     fn default() -> Self {
         Self { vol: 0.8, speed: 1.0, dim: 150.0, bg: None, cover: true, vis: true, vis_style: 0, shuffle: false,
-            repeat: 0, top: false, token: String::new(), likes: vec![], lists: vec![], history: vec![] }
+            repeat: 0, top: false, token: String::new(), panel: 200.0, likes: vec![], lists: vec![], history: vec![] }
     }
 }
 
@@ -53,26 +51,41 @@ impl<S: Source<Item = f32>> Source for Tap<S> {
 
 enum Msg {
     Cid(String), Tracks(String, Vec<Track>), Users(Vec<User>), Pls(Vec<Playlist>), Comments(u64, Vec<Comment>),
-    Audio(Track, Vec<u8>), Wave(u64, Vec<f32>), Info(String), Err(String), Ctl(MediaControlEvent),
+    Audio(Track, Vec<u8>), Wave(u64, Vec<f32>), Charts(Vec<(usize, Vec<Track>)>), Info(String), Err(String), Ctl(MediaControlEvent),
 }
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Search, Trend, Likes, Lists, History, Queue, Feed }
+enum Page { Home, Results, Queue, Library, Now }
 enum Act { Play(usize), Next(usize), Enq(usize), Like(usize), AddTo(usize, usize), Artist(usize),
     Related(usize), Copy(usize), Open(usize), Dl(usize), Remove(usize) }
 
+const GENRES: [(&str, &str); 8] = [("All Genres", "all-music"), ("Hip Hop", "hiphoprap"), ("Electronic", "electronic"),
+    ("Pop", "pop"), ("Dance & EDM", "danceedm"), ("Rock", "rock"), ("Ambient", "ambient"), ("R&B", "rbsoul")];
+const SIDE: Color32 = Color32::from_rgb(14, 13, 19);
+
 struct App {
     tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, cid: Option<String>, s: Saved,
-    tab: Tab, query: String, mode: u8, status: String, genre: usize, chart_kind: bool,
-    list: Vec<Track>, title: String, users: Vec<User>, pls: Vec<Playlist>, view: u8,
-    open_list: Option<usize>, new_list: String,
+    page: Page, hist: Vec<Page>, hi: usize, lib: u8, modal: u8, focus_search: bool,
+    query: String, mode: u8, status: String,
+    list: Vec<Track>, title: String, users: Vec<User>, pls: Vec<Playlist>, view: u8, charts: Vec<(usize, Vec<Track>)>,
+    open_list: Option<usize>, new_list: String, pending: Option<Act>,
     queue: Vec<Track>, qi: Option<usize>, loaded: bool, bytes: Option<Arc<Vec<u8>>>,
-    wave: Vec<f32>, comments: Vec<Comment>, show_comments: bool, show_set: bool,
+    wave: Vec<f32>, comments: Vec<Comment>, show_comments: bool,
     _stream: OutputStream, handle: OutputStreamHandle, sink: Option<Sink>,
     tap: Arc<Mutex<Vec<f32>>>, fft: Arc<dyn Fft<f32>>, spec: [f32; N],
     sleep: Option<Instant>, rng: u64, mc: Option<MediaControls>, last_os: Instant,
 }
 
 fn fmt(s: f32) -> String { format!("{}:{:02}", s as u32 / 60, s as u32 % 60) }
+fn kilo(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{:.1}K", n as f64 / 1e3) } else { n.to_string() }
+}
+fn open_dir(p: std::path::PathBuf) {
+    let _ = std::fs::create_dir_all(&p);
+    #[cfg(windows)] let c = "explorer";
+    #[cfg(target_os = "macos")] let c = "open";
+    #[cfg(all(not(windows), not(target_os = "macos")))] let c = "xdg-open";
+    let _ = std::process::Command::new(c).arg(p).spawn();
+}
 fn setup_fonts(ctx: &Context) {
     let mut f = FontDefinitions::default();
     for p in ["C:\\Windows\\Fonts\\YuGothR.ttc", "C:\\Windows\\Fonts\\meiryo.ttc",
@@ -97,11 +110,106 @@ fn make_controls(cc: &eframe::CreationContext, tx: mpsc::Sender<Msg>) -> Option<
     Some(mc)
 }
 
+fn nav(ui: &mut Ui, icon: &str, label: &str, sel: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    if sel || resp.hovered() { ui.painter().rect_filled(r, 8.0, Color32::from_white_alpha(if sel { 24 } else { 10 })); }
+    ui.painter().text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(16.0), Color32::GRAY);
+    ui.painter().text(pos2(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, label, FontId::proportional(14.5), Color32::WHITE);
+    resp.clicked()
+}
+fn card(ui: &mut Ui, art: &str, title: &str, sub: &str) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(172.0, 232.0), Sense::click());
+    let img = Rect::from_min_size(r.min, vec2(172.0, 172.0));
+    if art.is_empty() { ui.painter().rect_filled(img, 8.0, Color32::from_gray(40)); }
+    else { Image::new(art).fit_to_exact_size(img.size()).rounding(8.0).paint_at(ui, img); }
+    if resp.hovered() { ui.painter().rect_stroke(img, 8.0, Stroke::new(2.0, ORANGE)); }
+    let p = ui.painter().with_clip_rect(Rect::from_min_size(pos2(r.left(), img.bottom() + 4.0), vec2(172.0, 56.0)));
+    p.text(pos2(r.left(), img.bottom() + 8.0), Align2::LEFT_TOP, title, FontId::proportional(14.5), Color32::WHITE);
+    p.text(pos2(r.left(), img.bottom() + 30.0), Align2::LEFT_TOP, sub, FontId::proportional(12.0), Color32::GRAY);
+    resp
+}
+fn round_btn(ui: &mut Ui, glyph: &str, d: f32, fill: Color32, fg: Color32) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(d, d), Sense::click());
+    ui.painter().circle_filled(r.center(), d / 2.0, if resp.hovered() { fill.gamma_multiply(0.85) } else { fill });
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(d * 0.45), fg);
+    resp.clicked()
+}
+fn icon_btn(ui: &mut Ui, glyph: &str, on: bool) -> bool {
+    ui.add(Button::new(RichText::new(glyph).size(17.0).color(if on { ORANGE } else { Color32::LIGHT_GRAY })).frame(false)).clicked()
+}
+fn track_menu(ui: &mut Ui, i: usize, liked: bool, names: &[String], removable: bool, act: &mut Option<Act>) {
+    fn it(ui: &mut Ui, s: &str, a: Act, act: &mut Option<Act>) { if ui.button(s).clicked() { *act = Some(a); ui.close_menu(); } }
+    it(ui, "次に再生", Act::Next(i), act);
+    it(ui, "再生キューに追加", Act::Enq(i), act);
+    it(ui, if liked { "ライクを解除" } else { "ライク" }, Act::Like(i), act);
+    ui.menu_button("プレイリストに追加", |ui| {
+        if names.is_empty() { ui.label("ライブラリで作成してください"); }
+        for (k, n) in names.iter().enumerate() { if ui.button(n).clicked() { *act = Some(Act::AddTo(i, k)); ui.close_menu(); } }
+    });
+    it(ui, "アーティストへ移動", Act::Artist(i), act);
+    it(ui, "関連曲を開始", Act::Related(i), act);
+    it(ui, "リンクをコピー", Act::Copy(i), act);
+    it(ui, "ブラウザで開く", Act::Open(i), act);
+    it(ui, "ダウンロード", Act::Dl(i), act);
+    if removable { it(ui, "削除", Act::Remove(i), act); }
+}
+fn rows(ui: &mut Ui, items: &[Track], cur: Option<u64>, liked: &dyn Fn(u64) -> bool, names: &[String], removable: bool) -> Option<Act> {
+    let mut act = None;
+    ScrollArea::vertical().auto_shrink(false).show_rows(ui, 64.0, items.len(), |ui, range| {
+        for i in range {
+            let t = &items[i];
+            let col = if cur == Some(t.id) { ORANGE } else { Color32::WHITE };
+            ui.horizontal(|ui| {
+                ui.set_height(56.0);
+                let a = if t.art.is_empty() { ui.allocate_response(vec2(52.0, 52.0), Sense::click()) }
+                    else { ui.add(Image::new(t.art.as_str()).fit_to_exact_size(vec2(52.0, 52.0)).rounding(6.0).sense(Sense::click())) };
+                let tw = (ui.available_width() - 250.0).max(120.0);
+                let tr = ui.allocate_ui(vec2(tw, 52.0), |ui| ui.vertical(|ui| {
+                    let r = ui.add(Label::new(RichText::new(format!("{}{}", if liked(t.id) { "♥ " } else { "" }, t.title)).size(15.0).color(col)).truncate().sense(Sense::click()));
+                    ui.label(RichText::new(&t.artist).size(12.5).color(Color32::GRAY));
+                    r
+                }).inner).inner;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button("⋯", |ui| track_menu(ui, i, liked(t.id), names, removable, &mut act));
+                    ui.label(RichText::new(fmt(t.dur)).color(Color32::GRAY));
+                    ui.label(RichText::new(format!("{} 回再生", kilo(t.plays))).size(12.5).color(Color32::GRAY));
+                });
+                if a.clicked() || tr.clicked() { act = Some(Act::Play(i)); }
+                tr.context_menu(|ui| track_menu(ui, i, liked(t.id), names, removable, &mut act));
+            });
+        }
+    });
+    act
+}
+fn wave_bar(ui: &mut Ui, wave: &[f32], frac: f32, w: f32) -> Option<f32> {
+    let (r, resp) = ui.allocate_exact_size(vec2(w.max(60.0), 26.0), Sense::click_and_drag());
+    let n = (r.width() / 3.0) as usize;
+    for i in 0..n {
+        let f = i as f32 / n as f32;
+        let a = if wave.is_empty() { 0.2 } else { wave[((f * wave.len() as f32) as usize).min(wave.len() - 1)] };
+        let h = a.clamp(0.08, 1.0) * r.height();
+        let x = r.left() + i as f32 * 3.0;
+        ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.center().y - h / 2.0), pos2(x + 2.0, r.center().y + h / 2.0)), 1.0,
+            if f < frac { ORANGE } else { Color32::from_gray(110) });
+    }
+    if resp.clicked() || resp.dragged() { resp.interact_pointer_pos().map(|p| ((p.x - r.left()) / r.width()).clamp(0.0, 1.0)) } else { None }
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         setup_fonts(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(Visuals::dark());
+        cc.egui_ctx.style_mut(|st| {
+            st.visuals = Visuals::dark();
+            st.visuals.selection.bg_fill = ORANGE;
+            st.visuals.window_fill = Color32::from_rgb(27, 26, 34);
+            st.visuals.window_rounding = Rounding::same(16.0);
+            st.visuals.widgets.inactive.rounding = Rounding::same(8.0);
+            st.visuals.widgets.hovered.rounding = Rounding::same(8.0);
+            st.visuals.widgets.active.rounding = Rounding::same(8.0);
+            st.visuals.extreme_bg_color = Color32::from_rgb(30, 29, 38);
+            st.spacing.item_spacing = vec2(8.0, 8.0);
+        });
         let s: Saved = cc.storage.and_then(|st| st.get_string("s")).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
         let (t2, c2) = (tx.clone(), cc.egui_ctx.clone());
@@ -109,11 +217,11 @@ impl App {
         let (stream, handle) = OutputStream::try_default().expect("オーディオデバイスがありません");
         if s.top { cc.egui_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop)); }
         let mc = make_controls(cc, tx.clone());
-        Self { tx, rx, cid: None, s, tab: Tab::Trend, query: String::new(), mode: 0, status: "準備中…".into(), genre: 0,
-            chart_kind: false, list: vec![], title: String::new(), users: vec![], pls: vec![], view: 0, open_list: None,
-            new_list: String::new(), queue: vec![], qi: None, loaded: false, bytes: None, wave: vec![], comments: vec![],
-            show_comments: false, show_set: false, _stream: stream, handle, sink: None, tap: Default::default(),
-            fft: FftPlanner::new().plan_fft_forward(1024), spec: [0.0; N], sleep: None,
+        Self { tx, rx, cid: None, s, page: Page::Home, hist: vec![Page::Home], hi: 0, lib: 0, modal: 0, focus_search: false,
+            query: String::new(), mode: 0, status: "準備中…".into(), list: vec![], title: String::new(), users: vec![], pls: vec![],
+            view: 0, charts: vec![], open_list: None, new_list: String::new(), pending: None, queue: vec![], qi: None, loaded: false,
+            bytes: None, wave: vec![], comments: vec![], show_comments: true, _stream: stream, handle, sink: None,
+            tap: Default::default(), fft: FftPlanner::new().plan_fft_forward(1024), spec: [0.0; N], sleep: None,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64) | 1,
             mc, last_os: Instant::now() }
     }
@@ -122,10 +230,20 @@ impl App {
         let (tx, c, tok) = (self.tx.clone(), ctx.clone(), self.s.token.clone());
         thread::spawn(move || { tx.send(f(&cid, &tok).unwrap_or_else(Msg::Err)).ok(); c.request_repaint(); });
     }
+    fn go(&mut self, p: Page) {
+        if p == self.page { return; }
+        self.hist.truncate(self.hi + 1); self.hist.push(p); self.hi += 1; self.page = p;
+    }
+    fn back(&mut self) { if self.hi > 0 { self.hi -= 1; self.page = self.hist[self.hi]; } }
+    fn forward(&mut self) { if self.hi + 1 < self.hist.len() { self.hi += 1; self.page = self.hist[self.hi]; } }
     fn items(&self) -> &[Track] {
-        match self.tab {
-            Tab::Likes => &self.s.likes, Tab::History => &self.s.history, Tab::Queue => &self.queue,
-            Tab::Lists => self.open_list.and_then(|k| self.s.lists.get(k)).map_or(&[][..], |l| &l.1[..]),
+        match self.page {
+            Page::Queue => &self.queue,
+            Page::Library => match self.lib {
+                0 => &self.s.likes, 2 => &self.s.history,
+                1 => self.open_list.and_then(|k| self.s.lists.get(k)).map_or(&[][..], |l| &l.1[..]),
+                _ => &[],
+            },
             _ => &self.list,
         }
     }
@@ -138,7 +256,7 @@ impl App {
         let q = self.query.trim().to_string();
         if q.is_empty() { return; }
         if self.cid.is_none() { self.status = "準備中…".into(); return; }
-        self.status = "検索中…".into(); self.tab = Tab::Search;
+        self.status = "検索中…".into(); self.go(Page::Results);
         let mode = self.mode;
         self.job(ctx, move |c, t| {
             if q.starts_with("http") {
@@ -153,23 +271,16 @@ impl App {
                 };
             }
             match mode {
-                0 => Ok(Msg::Tracks(format!("「{q}」"), search_tracks(c, t, &q)?)),
+                0 => Ok(Msg::Tracks(format!("「{q}」の検索結果"), search_tracks(c, t, &q)?)),
                 1 => Ok(Msg::Users(search_users(c, t, &q)?)),
                 _ => Ok(Msg::Pls(search_playlists(c, t, &q)?)),
             }
         });
     }
-    fn load_charts(&mut self, ctx: &Context) {
-        self.status = "読み込み中…".into();
-        let g = format!("soundcloud:genres:{}", GENRES[self.genre].1);
-        let k = if self.chart_kind { "new" } else { "top" };
-        let title = format!("{} {}", GENRES[self.genre].0, if self.chart_kind { "ニュー&ホット" } else { "トップ50" });
-        self.job(ctx, move |c, t| Ok(Msg::Tracks(title, charts(c, t, k, &g)?)));
-    }
     fn play_at(&mut self, i: usize, ctx: &Context) {
         let Some(t) = self.queue.get(i).cloned() else { return };
         if let Some(s) = self.sink.take() { s.stop(); }
-        self.qi = Some(i); self.loaded = false; self.wave.clear(); self.status = "読み込み中…".into();
+        self.qi = Some(i); self.loaded = false; self.wave.clear(); self.comments.clear(); self.status = "読み込み中…".into();
         self.s.history.retain(|h| h.id != t.id); self.s.history.insert(0, t.clone()); self.s.history.truncate(200);
         let id = t.id;
         self.job(ctx, move |c, tk| { let (tr, b) = audio(c, tk, id)?; Ok(Msg::Audio(tr, b)) });
@@ -236,6 +347,10 @@ impl App {
             Ok(Msg::Info(format!("保存しました: {}", dir.join(name).display())))
         });
     }
+    fn open_artist(&mut self, id: u64, name: String, ctx: &Context) {
+        self.go(Page::Results);
+        self.job(ctx, move |c, t| Ok(Msg::Tracks(format!("{name} のトラック"), user_tracks(c, t, id)?)));
+    }
     fn act(&mut self, a: Act, ctx: &Context) {
         let items = self.items().to_vec();
         match a {
@@ -244,16 +359,15 @@ impl App {
             Act::Enq(i) => self.queue.push(items[i].clone()),
             Act::Like(i) => self.toggle_like(items[i].clone(), ctx),
             Act::AddTo(i, k) => if let Some(l) = self.s.lists.get_mut(k) { if !l.1.iter().any(|x| x.id == items[i].id) { l.1.push(items[i].clone()); } },
-            Act::Artist(i) => { let (id, n) = (items[i].artist_id, items[i].artist.clone()); self.tab = Tab::Search; self.view = 0;
-                self.job(ctx, move |c, t| Ok(Msg::Tracks(format!("{n} のトラック"), user_tracks(c, t, id)?))); }
-            Act::Related(i) => { let (id, n) = (items[i].id, items[i].title.clone()); self.tab = Tab::Search; self.view = 0;
+            Act::Artist(i) => self.open_artist(items[i].artist_id, items[i].artist.clone(), ctx),
+            Act::Related(i) => { let (id, n) = (items[i].id, items[i].title.clone()); self.go(Page::Results);
                 self.job(ctx, move |c, t| Ok(Msg::Tracks(format!("{n} の関連曲"), related(c, t, id)?))); }
             Act::Copy(i) => ctx.copy_text(items[i].url.clone()),
             Act::Open(i) => ctx.open_url(OpenUrl::new_tab(items[i].url.clone())),
             Act::Dl(i) => self.download(items[i].clone(), ctx),
-            Act::Remove(i) => match self.tab {
-                Tab::Queue => { self.queue.remove(i); if let Some(q) = self.qi { if i < q { self.qi = Some(q - 1); } else if i == q { self.qi = None; } } }
-                Tab::Lists => if let Some(l) = self.open_list.and_then(|k| self.s.lists.get_mut(k)) { l.1.remove(i); },
+            Act::Remove(i) => match self.page {
+                Page::Queue => { self.queue.remove(i); if let Some(q) = self.qi { if i < q { self.qi = Some(q - 1); } else if i == q { self.qi = None; } } }
+                Page::Library => if let Some(l) = self.open_list.and_then(|k| self.s.lists.get_mut(k)) { l.1.remove(i); },
                 _ => {}
             },
         }
@@ -278,10 +392,14 @@ impl App {
     fn handle_msgs(&mut self, ctx: &Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Cid(c) => { self.cid = Some(c); self.status.clear(); self.load_charts(ctx); }
-                Msg::Tracks(t, v) => { self.list = v; self.title = t; self.view = 0; self.status.clear(); }
-                Msg::Users(u) => { self.users = u; self.view = 1; self.status.clear(); }
-                Msg::Pls(p) => { self.pls = p; self.view = 2; self.status.clear(); }
+                Msg::Cid(c) => { self.cid = Some(c); self.status.clear();
+                    self.job(ctx, |c, t| { let mut v = vec![];
+                        for (i, g) in GENRES.iter().enumerate() { if let Ok(l) = charts(c, t, "trending", &format!("soundcloud:genres:{}", g.1)) { v.push((i, l)); } }
+                        Ok(Msg::Charts(v)) }); }
+                Msg::Charts(c) => self.charts = c,
+                Msg::Tracks(t, v) => { self.list = v; self.title = t; self.view = 0; self.status.clear(); self.go(Page::Results); }
+                Msg::Users(u) => { self.users = u; self.view = 1; self.title = "ユーザー".into(); self.status.clear(); self.go(Page::Results); }
+                Msg::Pls(p) => { self.pls = p; self.view = 2; self.title = "プレイリスト".into(); self.status.clear(); self.go(Page::Results); }
                 Msg::Comments(id, c) => if self.cur().map(|t| t.id) == Some(id) { self.comments = c },
                 Msg::Audio(t, b) => if self.cur().map(|c| c.id) == Some(t.id) { self.start(t, b) },
                 Msg::Wave(id, w) => if self.cur().map(|c| c.id) == Some(id) { self.wave = w },
@@ -297,35 +415,210 @@ impl App {
             }
         }
     }
-}
 
-fn rows(ui: &mut Ui, items: &[Track], cur: Option<u64>, liked: &dyn Fn(u64) -> bool, names: &[String], removable: bool) -> Option<Act> {
-    let mut act = None;
-    ScrollArea::vertical().auto_shrink(false).show_rows(ui, 46.0, items.len(), |ui, range| {
-        for i in range {
-            let t = &items[i];
-            let l = ui.horizontal(|ui| {
-                if !t.art.is_empty() { ui.add(Image::new(t.art.as_str()).fit_to_exact_size(vec2(40.0, 40.0)).rounding(4.0)); }
-                let col = if cur == Some(t.id) { ORANGE } else { Color32::WHITE };
-                let txt = RichText::new(format!("{}{}\n{}  {}", if liked(t.id) { "♥ " } else { "" }, t.title, t.artist, fmt(t.dur))).color(col);
-                ui.add(Label::new(txt).truncate().sense(Sense::click()))
-            }).inner;
-            if l.clicked() { act = Some(Act::Play(i)); }
-            l.context_menu(|ui| {
-                let b = |ui: &mut Ui, s: &str, a: Act, act: &mut Option<Act>| { if ui.button(s).clicked() { *act = Some(a); ui.close_menu(); } };
-                b(ui, "次に再生", Act::Next(i), &mut act); b(ui, "キューに追加", Act::Enq(i), &mut act);
-                b(ui, if liked(t.id) { "ライク解除" } else { "ライク" }, Act::Like(i), &mut act);
-                ui.menu_button("プレイリストに追加", |ui| {
-                    for (k, n) in names.iter().enumerate() { if ui.button(n).clicked() { act = Some(Act::AddTo(i, k)); ui.close_menu(); } }
-                });
-                b(ui, "アーティストのページ", Act::Artist(i), &mut act); b(ui, "関連曲", Act::Related(i), &mut act);
-                b(ui, "リンクをコピー", Act::Copy(i), &mut act); b(ui, "ブラウザで開く", Act::Open(i), &mut act);
-                b(ui, "ダウンロード", Act::Dl(i), &mut act);
-                if removable { b(ui, "削除", Act::Remove(i), &mut act); }
-            });
+    fn list_rows(&mut self, ui: &mut Ui, removable: bool) {
+        let names: Vec<String> = self.s.lists.iter().map(|l| l.0.clone()).collect();
+        let cur = self.cur().map(|t| t.id);
+        let act = { let lk = |id: u64| self.liked(id); rows(ui, self.items(), cur, &lk, &names, removable) };
+        if act.is_some() { self.pending = act; }
+    }
+    fn page_home(&mut self, ui: &mut Ui, ctx: &Context) {
+        ui.add_space(6.0);
+        ui.label(RichText::new("トラックとプレイリストを見つけよう").size(30.0));
+        if self.charts.is_empty() { ui.add_space(20.0); ui.label(if self.cid.is_some() { "読み込み中…" } else { "準備中…" }); return; }
+        let mut play: Option<(usize, usize)> = None;
+        let mut genre: Option<usize> = None;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.add_space(14.0);
+            ui.label(RichText::new("人気のトラック").size(20.0));
+            ScrollArea::horizontal().id_salt("pop").show(ui, |ui| ui.horizontal(|ui| {
+                for (j, t) in self.charts[0].1.iter().take(14).enumerate() {
+                    if card(ui, &t.art, &t.title, &t.artist).clicked() { play = Some((0, j)); }
+                }
+            }));
+            ui.add_space(14.0);
+            ui.label(RichText::new("ジャンル別トレンド").size(20.0));
+            ScrollArea::horizontal().id_salt("gen").show(ui, |ui| ui.horizontal(|ui| {
+                for (k, (gi, l)) in self.charts.iter().enumerate() {
+                    let art = l.first().map_or("", |t| t.art.as_str());
+                    if card(ui, art, GENRES[*gi].0, "Trending").clicked() { genre = Some(k); }
+                }
+            }));
+        });
+        if let Some((k, j)) = play { let l = self.charts[k].1.clone(); self.play_list(l, j, ctx); }
+        if let Some(k) = genre {
+            self.list = self.charts[k].1.clone(); self.title = format!("{} トレンド", GENRES[self.charts[k].0].0); self.view = 0; self.go(Page::Results);
         }
-    });
-    act
+    }
+    fn page_results(&mut self, ui: &mut Ui, ctx: &Context) {
+        ui.label(RichText::new(if self.title.is_empty() { "検索結果" } else { self.title.as_str() }).size(26.0));
+        match self.view {
+            1 => { let mut c = None;
+                for u in &self.users { if ui.button(format!("{}   ({} フォロワー)", u.name, kilo(u.followers))).clicked() { c = Some((u.id, u.name.clone())); } }
+                if let Some((id, n)) = c { self.open_artist(id, n, ctx); } }
+            2 => { let mut c = None;
+                for p in &self.pls { if ui.button(format!("{} / {}  ({}曲)", p.title, p.user, p.n)).clicked() { c = Some((p.id, p.title.clone())); } }
+                if let Some((id, n)) = c { self.job(ctx, move |cc, t| Ok(Msg::Tracks(n, playlist(cc, t, id)?))); } }
+            _ => {
+                if !self.list.is_empty() && ui.button("▶ すべて再生").clicked() { self.pending = Some(Act::Play(0)); }
+                self.list_rows(ui, false);
+            }
+        }
+    }
+    fn page_queue(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("再生キュー").size(26.0));
+        if self.queue.is_empty() { ui.label("まだ曲がありません。検索結果から曲を再生すると、ここに並びます。"); return; }
+        self.list_rows(ui, true);
+    }
+    fn page_library(&mut self, ui: &mut Ui, ctx: &Context) {
+        ui.label(RichText::new("ライブラリ").size(26.0));
+        ui.horizontal(|ui| {
+            for (i, n) in ["ライク", "プレイリスト", "履歴", "ダウンロード"].iter().enumerate() {
+                if ui.selectable_label(self.lib == i as u8, RichText::new(*n).size(15.0)).clicked() { self.lib = i as u8; self.open_list = None; }
+            }
+        });
+        ui.separator();
+        match self.lib {
+            0 => {
+                if !self.s.token.is_empty() { ui.horizontal(|ui| {
+                    if ui.button("マイライクを取得").clicked() { self.job(ctx, |c, t| Ok(Msg::Tracks("マイライク".into(), my_likes(c, t)?))); }
+                    if ui.button("フィードを開く").clicked() { self.job(ctx, |c, t| Ok(Msg::Tracks("フィード".into(), feed(c, t)?))); }
+                }); }
+                if self.s.likes.is_empty() { ui.label("ライクした曲がここに並びます。"); } else { self.list_rows(ui, false); }
+            }
+            1 => {
+                if self.open_list.is_some() {
+                    if ui.button("← 一覧へ").clicked() { self.open_list = None; } else { self.list_rows(ui, true); }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(&mut self.new_list).hint_text("新しいプレイリスト名"));
+                        if ui.button("作成").clicked() && !self.new_list.trim().is_empty() { self.s.lists.push((std::mem::take(&mut self.new_list), vec![])); }
+                    });
+                    let mut del = None;
+                    for (k, l) in self.s.lists.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.button(format!("{}  ({}曲)", l.0, l.1.len())).clicked() { self.open_list = Some(k); }
+                            if ui.small_button("削除").clicked() { del = Some(k); }
+                        });
+                    }
+                    if let Some(k) = del { self.s.lists.remove(k); }
+                }
+            }
+            2 => { if self.s.history.is_empty() { ui.label("再生履歴がここに並びます。"); } else { self.list_rows(ui, false); } }
+            _ => {
+                let dir = dirs::audio_dir().unwrap_or_default().join("SoundCloud Plus");
+                if ui.button("フォルダを開く").clicked() { open_dir(dir); }
+                ui.label("曲の「⋯」→「ダウンロード」で保存できます。");
+            }
+        }
+    }
+    fn page_now(&mut self, ui: &mut Ui, ctx: &Context) {
+        let r = ui.max_rect();
+        if let Some(t) = self.cur().cloned() {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                if !t.art.is_empty() { ui.add(Image::new(t.art.as_str()).fit_to_exact_size(vec2(320.0, 320.0)).rounding(16.0)); }
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.add_space(20.0);
+                    ui.label(RichText::new(&t.title).size(30.0).strong());
+                    if ui.link(RichText::new(&t.artist).size(16.0)).clicked() { self.open_artist(t.artist_id, t.artist.clone(), ctx); }
+                    ui.label(RichText::new(format!("▶ {}   ♥ {}", kilo(t.plays), kilo(t.likes))).color(Color32::GRAY));
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.liked(t.id) { "♥ ライク済み" } else { "♡ ライク" }).clicked() { self.toggle_like(t.clone(), ctx); }
+                        if ui.button("ダウンロード").clicked() { self.download(t.clone(), ctx); }
+                        if ui.button("リンクをコピー").clicked() { ctx.copy_text(t.url.clone()); }
+                        if ui.selectable_label(self.show_comments, "コメント").clicked() {
+                            self.show_comments = !self.show_comments;
+                            if self.show_comments { let id = t.id; self.job(ctx, move |c, tk| Ok(Msg::Comments(id, comments(c, tk, id)?))); }
+                        }
+                    });
+                    if self.show_comments {
+                        let mut seek = None;
+                        ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                            for c in &self.comments {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.link(fmt(c.at)).clicked() { seek = Some(c.at); }
+                                    ui.label(RichText::new(&c.user).strong()); ui.label(&c.body);
+                                });
+                            }
+                        });
+                        if let Some(s) = seek { self.seek(s); }
+                    }
+                });
+            });
+        } else {
+            ui.vertical_centered(|ui| { ui.add_space(r.height() * 0.3); ui.label(RichText::new("曲を選んで再生").size(20.0)); });
+        }
+        if self.s.vis {
+            let (h, bw, p) = (r.height() * 0.35, r.width() / N as f32, ui.painter());
+            let col = ORANGE.gamma_multiply(0.85);
+            match self.s.vis_style {
+                0 => for (i, v) in self.spec.iter().enumerate() { let x = r.left() + i as f32 * bw;
+                    p.rect_filled(Rect::from_min_max(pos2(x + 1.0, r.bottom() - v * h), pos2(x + bw - 1.0, r.bottom())), 2.0, col); },
+                1 => for (i, v) in self.spec.iter().enumerate() { let x = r.left() + i as f32 * bw; let c = r.bottom() - h / 2.0;
+                    p.rect_filled(Rect::from_min_max(pos2(x + 1.0, c - v * h / 2.0), pos2(x + bw - 1.0, c + v * h / 2.0)), 2.0, col); },
+                _ => { let pts: Vec<Pos2> = self.spec.iter().enumerate().map(|(i, v)| pos2(r.left() + (i as f32 + 0.5) * bw, r.bottom() - v * h)).collect();
+                    p.add(Shape::line(pts, Stroke::new(3.0, col))); }
+            }
+        }
+    }
+    fn modals(&mut self, ctx: &Context) {
+        if self.modal == 0 { return; }
+        let m = self.modal;
+        let mut open = true;
+        Window::new(["", "背景", "設定", "ログイン"][m as usize]).anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false).resizable(false).open(&mut open).min_width(440.0).show(ctx, |ui| {
+            match m {
+                1 => {
+                    ui.label("アプリの後ろに、好きな画像・GIFを表示します");
+                    ui.horizontal(|ui| {
+                        if ui.button("＋ 画像・GIFを追加").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().add_filter("画像/GIF", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
+                                self.s.bg = Some(format!("file://{}", p.display()));
+                            }
+                        }
+                        if ui.selectable_label(self.s.bg.is_none(), "背景なし").clicked() { self.s.bg = None; }
+                    });
+                    ui.separator();
+                    let mut pct = self.s.dim / 255.0 * 100.0;
+                    if ui.add(Slider::new(&mut pct, 0.0..=100.0).text("暗くする").suffix("%")).changed() { self.s.dim = pct / 100.0 * 255.0; }
+                    let mut pp = self.s.panel / 255.0 * 100.0;
+                    if ui.add(Slider::new(&mut pp, 0.0..=100.0).text("パネルの濃さ").suffix("%")).changed() { self.s.panel = pp / 100.0 * 255.0; }
+                    ui.horizontal(|ui| {
+                        ui.label("表示");
+                        ui.selectable_value(&mut self.s.cover, true, "画面いっぱい");
+                        ui.selectable_value(&mut self.s.cover, false, "全体を表示");
+                    });
+                }
+                2 => {
+                    ui.checkbox(&mut self.s.vis, "ビジュアライザーを表示（再生中ページ）");
+                    ComboBox::from_id_salt("vs").selected_text(["バー", "ミラー", "ライン"][self.s.vis_style as usize]).show_ui(ui, |ui| {
+                        for (i, n) in ["バー", "ミラー", "ライン"].iter().enumerate() { ui.selectable_value(&mut self.s.vis_style, i as u8, *n); }
+                    });
+                    if ui.checkbox(&mut self.s.top, "常に手前に表示").changed() {
+                        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.s.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }));
+                    }
+                    ui.separator();
+                    ui.label("操作: Space 再生/停止 ・ ←→ 5秒シーク ・ ↑↓ 音量 ・ 曲の右クリックでメニュー");
+                }
+                _ => {
+                    if self.s.token.is_empty() {
+                        ui.label("ログインすると、フィード・ライク同期・マイライクが使えます。");
+                        if ui.button("SoundCloudを開く（ログイン / アカウント登録）").clicked() { ctx.open_url(OpenUrl::new_tab("https://soundcloud.com/")); }
+                        ui.label("OAuthトークン（上級者向け）");
+                        ui.add(TextEdit::singleline(&mut self.s.token).password(true).desired_width(380.0));
+                    } else {
+                        ui.label("ログイン中（トークン設定済み）");
+                        if ui.button("ログアウト").clicked() { self.s.token.clear(); }
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            if ui.add(Button::new(RichText::new("完了").color(Color32::BLACK)).fill(Color32::WHITE).rounding(16.0)).clicked() { self.modal = 0; }
+        });
+        if !open { self.modal = 0; }
+    }
 }
 
 impl eframe::App for App {
@@ -346,7 +639,7 @@ impl eframe::App for App {
 
         let screen = ctx.screen_rect();
         let bgp = ctx.layer_painter(LayerId::background());
-        bgp.rect_filled(screen, 0.0, Color32::from_rgb(18, 18, 22));
+        bgp.rect_filled(screen, 0.0, Color32::from_rgb(11, 10, 15));
         if let Some(u) = self.s.bg.clone() {
             if let Ok(TexturePoll::Ready { texture }) = Image::new(u.as_str()).load_for_size(ctx, screen.size()) {
                 let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -358,200 +651,118 @@ impl eframe::App for App {
                 bgp.image(texture.id, screen, uv, Color32::WHITE);
             }
         }
-        let glass = |a: u8| Frame::none().fill(Color32::from_black_alpha(a)).inner_margin(10.0);
-        let mut pending: Option<Act> = None;
+        let panel_a = self.s.panel as u8;
 
-        TopBottomPanel::bottom("ctl").frame(glass(190)).show(ctx, |ui| {
+        SidePanel::left("nav").exact_width(235.0).resizable(false)
+            .frame(Frame::none().fill(SIDE.gamma_multiply(panel_a as f32 / 255.0)).inner_margin(12.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(Image::new(eframe::egui::include_image!("../assets/logo.png")).fit_to_exact_size(vec2(48.0, 30.0)));
+                ui.label(RichText::new("SoundCloud Plus").size(17.0).strong());
+            });
+            ui.add_space(14.0);
+            let p = self.page;
+            if nav(ui, "🏠", "ホーム", p == Page::Home) { self.go(Page::Home); }
+            if nav(ui, "🔍", "検索", p == Page::Results) { self.go(Page::Results); self.focus_search = true; }
+            if nav(ui, "☰", "再生キュー", p == Page::Queue) { self.go(Page::Queue); }
+            if nav(ui, "🖼", "背景", self.modal == 1) { self.modal = 1; }
+            if nav(ui, "⚙", "設定", self.modal == 2) { self.modal = 2; }
+            ui.add_space(10.0); ui.separator();
+            ui.label(RichText::new("ライブラリ").size(12.0).color(Color32::GRAY));
+            if nav(ui, "📚", "ライブラリ", p == Page::Library) { self.go(Page::Library); }
+            ui.add_space(10.0);
+            if self.s.token.is_empty() {
+                ui.label(RichText::new("ログインすると").strong().size(12.5));
+                ui.label(RichText::new("フィード・いいね・プレイリストが見られるようになります").size(12.0));
+                if ui.add(Button::new(RichText::new("ログイン").color(Color32::WHITE)).fill(ORANGE).rounding(16.0)).clicked() { self.modal = 3; }
+            } else { ui.label(RichText::new("ログイン中").size(12.5).color(Color32::GRAY)); }
+        });
+
+        TopBottomPanel::top("bar").frame(Frame::none().fill(Color32::from_black_alpha(panel_a / 2)).inner_margin(12.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.hi > 0, Button::new(RichText::new("‹").size(20.0)).frame(false)).clicked() { self.back(); }
+                if ui.add_enabled(self.hi + 1 < self.hist.len(), Button::new(RichText::new("›").size(20.0)).frame(false)).clicked() { self.forward(); }
+                ComboBox::from_id_salt("md").width(90.0).selected_text(["曲", "ユーザー", "プレイリスト"][self.mode as usize]).show_ui(ui, |ui| {
+                    for (i, n) in ["曲", "ユーザー", "プレイリスト"].iter().enumerate() { ui.selectable_value(&mut self.mode, i as u8, *n); }
+                });
+                let r = ui.add(TextEdit::singleline(&mut self.query).hint_text("曲、アーティスト、ジャンルを検索 / URL").desired_width(460.0).font(FontId::proportional(15.0)));
+                if self.focus_search { r.request_focus(); self.focus_search = false; }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { self.search(ctx); }
+                if !self.status.is_empty() { ui.label(RichText::new(&self.status).color(Color32::GRAY)); }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.menu_button("👤", |ui| {
+                        if ui.button("ログイン").clicked() { self.modal = 3; ui.close_menu(); }
+                        if ui.button("アカウント登録").clicked() { ctx.open_url(OpenUrl::new_tab("https://soundcloud.com/")); ui.close_menu(); }
+                    });
+                });
+            });
+        });
+
+        TopBottomPanel::bottom("player").exact_height(92.0).frame(Frame::none().fill(Color32::from_black_alpha(panel_a.max(120))).inner_margin(10.0)).show(ctx, |ui| {
             let dur = self.cur().map_or(0.0, |t| t.dur);
             let pos = self.pos();
-            ui.horizontal(|ui| {
-                if ui.button("|<").clicked() { self.advance(-1, false, ctx) }
-                let playing = self.sink.as_ref().map_or(false, |s| !s.is_paused());
-                if ui.button(if playing { " II " } else { " ▶ " }).clicked() { self.toggle() }
-                if ui.button(">|").clicked() { self.advance(1, false, ctx) }
-                if ui.selectable_label(self.s.shuffle, "シャッフル").clicked() { self.s.shuffle = !self.s.shuffle }
-                if ui.button(["リピート:なし", "リピート:全曲", "リピート:1曲"][self.s.repeat as usize]).clicked() { self.s.repeat = (self.s.repeat + 1) % 3 }
-                ui.label(fmt(pos));
-                let w = (ui.available_width() - 330.0).max(100.0);
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click_and_drag());
-                let n = (r.width() / 3.0) as usize;
-                let frac = if dur > 0.0 { pos / dur } else { 0.0 };
-                for i in 0..n {
-                    let f = i as f32 / n as f32;
-                    let a = if self.wave.is_empty() { 0.2 } else { self.wave[((f * self.wave.len() as f32) as usize).min(self.wave.len() - 1)] };
-                    let h = a.clamp(0.08, 1.0) * r.height();
-                    let x = r.left() + i as f32 * 3.0;
-                    ui.painter().rect_filled(Rect::from_min_max(pos2(x, r.center().y - h / 2.0), pos2(x + 2.0, r.center().y + h / 2.0)), 1.0,
-                        if f < frac { ORANGE } else { Color32::from_gray(120) });
-                }
-                if resp.clicked() || resp.dragged() { if let Some(p) = resp.interact_pointer_pos() { self.seek(((p.x - r.left()) / r.width()).clamp(0.0, 1.0) * dur); } }
-                ui.label(fmt(dur));
-                ui.spacing_mut().slider_width = 70.0;
-                if ui.add(Slider::new(&mut self.s.vol, 0.0..=1.0).show_value(false)).changed() { if let Some(s) = &self.sink { s.set_volume(self.s.vol) } }
-                ComboBox::from_id_salt("spd").width(54.0).selected_text(format!("{}x", self.s.speed)).show_ui(ui, |ui| {
-                    for v in [0.75, 1.0, 1.25, 1.5, 2.0] { if ui.selectable_value(&mut self.s.speed, v, format!("{v}x")).clicked() { if let Some(s) = &self.sink { s.set_speed(v) } } }
+            ui.columns(3, |c| {
+                c[0].horizontal(|ui| {
+                    if let Some(t) = self.cur().cloned() {
+                        let a = if t.art.is_empty() { ui.allocate_response(vec2(56.0, 56.0), Sense::click()) }
+                            else { ui.add(Image::new(t.art.as_str()).fit_to_exact_size(vec2(56.0, 56.0)).rounding(6.0).sense(Sense::click())) };
+                        if a.clicked() { self.go(Page::Now); }
+                        ui.vertical(|ui| {
+                            ui.add(Label::new(RichText::new(&t.title).strong()).truncate());
+                            ui.add(Label::new(RichText::new(&t.artist).size(12.5).color(Color32::GRAY)).truncate());
+                        });
+                    } else { ui.label(RichText::new("曲を選んでください").color(Color32::GRAY)); }
                 });
-                let sl = self.sleep.map_or("スリープ".to_string(), |e| format!("残{}分", e.saturating_duration_since(Instant::now()).as_secs() / 60 + 1));
-                ComboBox::from_id_salt("slp").width(70.0).selected_text(sl).show_ui(ui, |ui| {
-                    if ui.selectable_label(false, "オフ").clicked() { self.sleep = None }
-                    for m in [15u64, 30, 60, 90] { if ui.selectable_label(false, format!("{m}分")).clicked() { self.sleep = Some(Instant::now() + Duration::from_secs(m * 60)) } }
-                });
-                if ui.button("⚙").clicked() { self.show_set = !self.show_set }
-            });
-            if !self.status.is_empty() { ui.label(&self.status); }
-        });
-
-        SidePanel::left("list").default_width(400.0).frame(glass(170)).show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (t, n) in [(Tab::Search, "検索"), (Tab::Trend, "トレンド"), (Tab::Likes, "ライク"), (Tab::Lists, "プレイリスト"),
-                    (Tab::History, "履歴"), (Tab::Queue, "キュー"), (Tab::Feed, "フィード")] {
-                    if ui.selectable_label(self.tab == t, n).clicked() {
-                        self.tab = t;
-                        if t == Tab::Feed { self.job(ctx, |c, tk| Ok(Msg::Tracks("フィード".into(), feed(c, tk)?))); }
-                        if t == Tab::Likes && !self.s.token.is_empty() && ui.input(|i| i.modifiers.shift) { self.job(ctx, |c, tk| Ok(Msg::Tracks("マイライク".into(), my_likes(c, tk)?))); }
-                    }
-                }
-            });
-            ui.separator();
-            let mut users_click = None; let mut pl_click = None;
-            match self.tab {
-                Tab::Search => {
+                c[1].vertical_centered(|ui| {
                     ui.horizontal(|ui| {
-                        ComboBox::from_id_salt("md").width(80.0).selected_text(["曲", "ユーザー", "プレイリスト"][self.mode as usize]).show_ui(ui, |ui| {
-                            for (i, n) in ["曲", "ユーザー", "プレイリスト"].iter().enumerate() { ui.selectable_value(&mut self.mode, i as u8, *n); }
-                        });
-                        let r = ui.add(TextEdit::singleline(&mut self.query).hint_text("検索 / SoundCloudのURL").desired_width(f32::INFINITY));
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) { self.search(ctx); }
+                        ui.add_space((ui.available_width() / 2.0 - 110.0).max(0.0));
+                        if icon_btn(ui, "🔀", self.s.shuffle) { self.s.shuffle = !self.s.shuffle; }
+                        if icon_btn(ui, "⏮", false) { self.advance(-1, false, ctx); }
+                        let playing = self.sink.as_ref().map_or(false, |s| !s.is_paused());
+                        if round_btn(ui, if playing { "⏸" } else { "▶" }, 40.0, Color32::WHITE, Color32::BLACK) { self.toggle(); }
+                        if icon_btn(ui, "⏭", false) { self.advance(1, false, ctx); }
+                        if icon_btn(ui, ["🔁", "🔁", "🔂"][self.s.repeat as usize], self.s.repeat > 0) { self.s.repeat = (self.s.repeat + 1) % 3; }
                     });
-                }
-                Tab::Trend => {
                     ui.horizontal(|ui| {
-                        ComboBox::from_id_salt("gn").selected_text(GENRES[self.genre].0).show_ui(ui, |ui| {
-                            for (i, g) in GENRES.iter().enumerate() { ui.selectable_value(&mut self.genre, i, g.0); }
-                        });
-                        ui.selectable_value(&mut self.chart_kind, false, "トップ"); ui.selectable_value(&mut self.chart_kind, true, "ニュー&ホット");
-                        if ui.button("読み込み").clicked() { self.load_charts(ctx); }
-                    });
-                }
-                Tab::Lists => {
-                    if self.open_list.is_some() { if ui.button("← 一覧へ").clicked() { self.open_list = None; } }
-                    else {
-                        ui.horizontal(|ui| {
-                            ui.add(TextEdit::singleline(&mut self.new_list).hint_text("新規プレイリスト名"));
-                            if ui.button("作成").clicked() && !self.new_list.trim().is_empty() { self.s.lists.push((std::mem::take(&mut self.new_list), vec![])); }
-                        });
-                        let mut del = None;
-                        for (k, l) in self.s.lists.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                if ui.button(format!("{} ({}曲)", l.0, l.1.len())).clicked() { self.open_list = Some(k); }
-                                if ui.small_button("削除").clicked() { del = Some(k); }
-                            });
-                        }
-                        if let Some(k) = del { self.s.lists.remove(k); }
-                    }
-                }
-                _ => {}
-            }
-            if self.tab == Tab::Search && self.view == 1 {
-                for u in &self.users { if ui.button(format!("{}  ({}フォロワー)", u.name, u.followers)).clicked() { users_click = Some(u.clone()); } }
-            } else if self.tab == Tab::Search && self.view == 2 {
-                for p in &self.pls { if ui.button(format!("{} / {} ({}曲)", p.title, p.user, p.n)).clicked() { pl_click = Some(p.clone()); } }
-            } else if !(self.tab == Tab::Lists && self.open_list.is_none()) {
-                if !self.title.is_empty() && matches!(self.tab, Tab::Search | Tab::Trend | Tab::Feed) { ui.label(RichText::new(&self.title).strong()); }
-                let items = self.items();
-                if !items.is_empty() && ui.small_button("全て再生").clicked() { pending = Some(Act::Play(0)); }
-                let names: Vec<String> = self.s.lists.iter().map(|l| l.0.clone()).collect();
-                let lk = |id: u64| self.liked(id);
-                if let Some(a) = rows(ui, items, self.cur().map(|t| t.id), &lk, &names, matches!(self.tab, Tab::Queue | Tab::Lists)) { pending = Some(a); }
-            }
-            if let Some(u) = users_click { self.view = 0; self.job(ctx, move |c, t| Ok(Msg::Tracks(format!("{} のトラック", u.name), user_tracks(c, t, u.id)?))); }
-            if let Some(p) = pl_click { self.view = 0; self.job(ctx, move |c, t| Ok(Msg::Tracks(p.title.clone(), playlist(c, t, p.id)?))); }
-        });
-        if let Some(a) = pending { self.act(a, ctx); }
-
-        CentralPanel::default().frame(Frame::none().fill(Color32::from_black_alpha(self.s.dim as u8))).show(ctx, |ui| {
-            let r = ui.max_rect();
-            if let Some(t) = self.cur().cloned() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(24.0);
-                    if !t.art.is_empty() { ui.add(Image::new(t.art.as_str()).fit_to_exact_size(vec2(260.0, 260.0)).rounding(14.0)); }
-                    ui.heading(&t.title);
-                    if ui.link(&t.artist).clicked() {
-                        let (id, n) = (t.artist_id, t.artist.clone()); self.tab = Tab::Search; self.view = 0;
-                        self.job(ctx, move |c, tk| Ok(Msg::Tracks(format!("{n} のトラック"), user_tracks(c, tk, id)?)));
-                    }
-                    ui.label(format!("▶ {}   ♥ {}", t.plays, t.likes));
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() / 2.0 - 190.0).max(0.0));
-                        if ui.button(if self.liked(t.id) { "♥ ライク済" } else { "♡ ライク" }).clicked() { self.toggle_like(t.clone(), ctx); }
-                        if ui.button("ダウンロード").clicked() { self.download(t.clone(), ctx); }
-                        if ui.button("リンクをコピー").clicked() { ctx.copy_text(t.url.clone()); }
-                        if ui.selectable_label(self.show_comments, "コメント").clicked() {
-                            self.show_comments = !self.show_comments;
-                            if self.show_comments { let id = t.id; self.job(ctx, move |c, tk| Ok(Msg::Comments(id, comments(c, tk, id)?))); }
-                        }
+                        ui.label(RichText::new(fmt(pos)).size(12.0));
+                        let w = ui.available_width() - 48.0;
+                        if let Some(f) = wave_bar(ui, &self.wave, if dur > 0.0 { pos / dur } else { 0.0 }, w) { self.seek(f * dur); }
+                        ui.label(RichText::new(fmt(dur)).size(12.0));
                     });
                 });
-                if self.show_comments {
-                    let mut seek = None;
-                    ScrollArea::vertical().max_height(r.height() * 0.28).show(ui, |ui| {
-                        for c in &self.comments {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.link(fmt(c.at)).clicked() { seek = Some(c.at); }
-                                ui.label(RichText::new(&c.user).strong()); ui.label(&c.body);
-                            });
-                        }
+                c[2].with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_btn(ui, "☰", self.page == Page::Queue) { self.go(Page::Queue); }
+                    if icon_btn(ui, "🎵", self.page == Page::Now) { self.go(Page::Now); }
+                    ui.spacing_mut().slider_width = 90.0;
+                    if ui.add(Slider::new(&mut self.s.vol, 0.0..=1.0).show_value(false)).changed() { if let Some(s) = &self.sink { s.set_volume(self.s.vol) } }
+                    ui.label("🔊");
+                    ComboBox::from_id_salt("slp").width(66.0).selected_text(self.sleep.map_or("スリープ".to_string(), |e| format!("残{}分", e.saturating_duration_since(Instant::now()).as_secs() / 60 + 1))).show_ui(ui, |ui| {
+                        if ui.selectable_label(false, "オフ").clicked() { self.sleep = None }
+                        for m in [15u64, 30, 60, 90] { if ui.selectable_label(false, format!("{m}分")).clicked() { self.sleep = Some(Instant::now() + Duration::from_secs(m * 60)) } }
                     });
-                    if let Some(s) = seek { self.seek(s); }
-                }
-            } else {
-                ui.vertical_centered(|ui| { ui.add_space(r.height() * 0.3); ui.heading("SoundCloud Plus"); ui.label("曲を選んで再生"); });
-            }
-            if self.s.vis {
-                let (h, bw, p) = (r.height() * 0.35, r.width() / N as f32, ui.painter());
-                let col = ORANGE.gamma_multiply(0.85);
-                match self.s.vis_style {
-                    0 => for (i, v) in self.spec.iter().enumerate() { let x = r.left() + i as f32 * bw;
-                        p.rect_filled(Rect::from_min_max(pos2(x + 1.0, r.bottom() - v * h), pos2(x + bw - 1.0, r.bottom())), 2.0, col); },
-                    1 => for (i, v) in self.spec.iter().enumerate() { let x = r.left() + i as f32 * bw; let c = r.bottom() - h / 2.0;
-                        p.rect_filled(Rect::from_min_max(pos2(x + 1.0, c - v * h / 2.0), pos2(x + bw - 1.0, c + v * h / 2.0)), 2.0, col); },
-                    _ => { let pts: Vec<Pos2> = self.spec.iter().enumerate().map(|(i, v)| pos2(r.left() + (i as f32 + 0.5) * bw, r.bottom() - v * h)).collect();
-                        p.add(Shape::line(pts, Stroke::new(3.0, col))); }
-                }
-            }
+                    ComboBox::from_id_salt("spd").width(52.0).selected_text(format!("{}x", self.s.speed)).show_ui(ui, |ui| {
+                        for v in [0.75, 1.0, 1.25, 1.5, 2.0] { if ui.selectable_value(&mut self.s.speed, v, format!("{v}x")).clicked() { if let Some(s) = &self.sink { s.set_speed(v) } } }
+                    });
+                });
+            });
         });
 
-        let mut open = self.show_set;
-        Window::new("設定").open(&mut open).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("背景を選択…").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("画像/GIF", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() { self.s.bg = Some(format!("file://{}", p.display())); }
-                }
-                if ui.button("背景を消す").clicked() { self.s.bg = None }
-            });
-            ui.checkbox(&mut self.s.cover, "背景を画面に合わせて拡大(cover)");
-            ui.add(Slider::new(&mut self.s.dim, 0.0..=255.0).text("暗さ"));
-            ui.checkbox(&mut self.s.vis, "ビジュアライザー");
-            ComboBox::from_id_salt("vs").selected_text(["バー", "ミラー", "ライン"][self.s.vis_style as usize]).show_ui(ui, |ui| {
-                for (i, n) in ["バー", "ミラー", "ライン"].iter().enumerate() { ui.selectable_value(&mut self.s.vis_style, i as u8, *n); }
-            });
-            if ui.checkbox(&mut self.s.top, "常に手前に表示").changed() {
-                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.s.top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }));
+        CentralPanel::default().frame(Frame::none().fill(Color32::from_black_alpha(self.s.dim as u8)).inner_margin(20.0)).show(ctx, |ui| {
+            match self.page {
+                Page::Home => self.page_home(ui, ctx),
+                Page::Results => self.page_results(ui, ctx),
+                Page::Queue => self.page_queue(ui),
+                Page::Library => self.page_library(ui, ctx),
+                Page::Now => self.page_now(ui, ctx),
             }
-            ui.separator();
-            ui.label("OAuthトークン(任意: ライク同期/フィード/マイライク)");
-            ui.add(TextEdit::singleline(&mut self.s.token).password(true).desired_width(300.0));
-            ui.label("ライクタブをShift+クリックでマイライクを取得");
-            ui.label("操作: Space再生/停止, ←→ 5秒シーク, ↑↓ 音量, 右クリックで曲メニュー");
         });
-        self.show_set = open;
+        self.modals(ctx);
+        if let Some(a) = self.pending.take() { self.act(a, ctx); }
         ctx.request_repaint_after(Duration::from_millis(33));
     }
 }
-impl App { fn bg_uri(&self) -> Option<String> { self.s.bg.clone() } }
 
 fn main() -> eframe::Result {
     eframe::run_native("SoundCloud Plus", eframe::NativeOptions {
-        viewport: ViewportBuilder::default().with_inner_size([1100.0, 700.0]), ..Default::default()
+        viewport: ViewportBuilder::default().with_inner_size([1280.0, 780.0]), ..Default::default()
     }, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
