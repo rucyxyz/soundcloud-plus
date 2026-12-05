@@ -1,4 +1,4 @@
-# SoundCloud Plus 0.2
+# SoundCloud Plus
 Rust + egui 製の軽量SoundCloudクライアント(非公式・ブラウザエンジンなし・広告なし)
 
 ## 機能
