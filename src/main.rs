@@ -345,21 +345,19 @@ impl eframe::App for App {
         self.update_spectrum();
 
         let screen = ctx.screen_rect();
-        Area::new("bg".into()).order(Order::Background).fixed_pos(Pos2::ZERO).interactable(false).show(ctx, |ui| {
-            ui.painter().rect_filled(screen, 0.0, Color32::from_rgb(18, 18, 22));
-            if let Some(u) = &self.bg_uri() {
-                let mut img = Image::new(u.as_str()).maintain_aspect_ratio(false);
-                if self.s.cover {
-                    if let Some(sz) = Image::new(u.as_str()).fit_to_original_size(1.0).load_and_calc_size(ui, screen.size()) {
-                        let (ia, sa) = (sz.x / sz.y.max(1.0), screen.width() / screen.height().max(1.0));
-                        let uv = if ia > sa { let w = sa / ia; Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0)) }
-                            else { let h = ia / sa; Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0)) };
-                        img = img.uv(uv);
-                    }
-                }
-                img.paint_at(ui, screen);
+        let bgp = ctx.layer_painter(LayerId::background());
+        bgp.rect_filled(screen, 0.0, Color32::from_rgb(18, 18, 22));
+        if let Some(u) = self.s.bg.clone() {
+            if let Ok(TexturePoll::Ready { texture }) = Image::new(u.as_str()).load_for_size(ctx, screen.size()) {
+                let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                let uv = if self.s.cover {
+                    let (ia, sa) = (texture.size.x / texture.size.y.max(1.0), screen.width() / screen.height().max(1.0));
+                    if ia > sa { let w = sa / ia; Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0)) }
+                    else { let h = ia / sa; Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0)) }
+                } else { full };
+                bgp.image(texture.id, screen, uv, Color32::WHITE);
             }
-        });
+        }
         let glass = |a: u8| Frame::none().fill(Color32::from_black_alpha(a)).inner_margin(10.0);
         let mut pending: Option<Act> = None;
 
