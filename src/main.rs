@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod api;
 use api::*;
-use eframe::egui::{self, *};
+use eframe::egui::{load::TexturePoll, *};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
@@ -312,7 +312,7 @@ fn rows(ui: &mut Ui, items: &[Track], cur: Option<u64>, liked: &dyn Fn(u64) -> b
             }).inner;
             if l.clicked() { act = Some(Act::Play(i)); }
             l.context_menu(|ui| {
-                let mut b = |ui: &mut Ui, s: &str, a: Act, act: &mut Option<Act>| { if ui.button(s).clicked() { *act = Some(a); ui.close_menu(); } };
+                let b = |ui: &mut Ui, s: &str, a: Act, act: &mut Option<Act>| { if ui.button(s).clicked() { *act = Some(a); ui.close_menu(); } };
                 b(ui, "次に再生", Act::Next(i), &mut act); b(ui, "キューに追加", Act::Enq(i), &mut act);
                 b(ui, if liked(t.id) { "ライク解除" } else { "ライク" }, Act::Like(i), &mut act);
                 ui.menu_button("プレイリストに追加", |ui| {
